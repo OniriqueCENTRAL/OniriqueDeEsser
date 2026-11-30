@@ -3,6 +3,63 @@
 
 using namespace onirique::deess;
 
+namespace
+{
+    // les prises des plugins ouverts : deux plugins (une piste dupliquée) n'écrivent jamais dans le même fichier
+    juce::CriticalSection& idsLock() { static juce::CriticalSection l; return l; }
+    juce::StringArray& liveIds() { static juce::StringArray a; return a; }
+    bool claimId (const juce::String& id)
+    {
+        const juce::ScopedLock sl (idsLock());
+        if (liveIds().contains (id)) return false;
+        liveIds().add (id);
+        return true;
+    }
+    void releaseId (const juce::String& id) { const juce::ScopedLock sl (idsLock()); liveIds().removeString (id); }
+
+    // à quel point les événements tombent sur leur son dans la prise (écart des niveaux, en dB ; petit = bien placés)
+    double misfit (const Store& st, const std::vector<Event>& ev, double k)
+    {
+        std::vector<double> d;
+        for (const auto& e : ev)
+        {
+            const auto a = (juce::int64) std::llround ((double) e.start * k), b = (juce::int64) std::llround ((double) e.end * k);
+            const float p = st.peak (a, std::max (a + 1, b));
+            d.push_back ((p > 1.0e-5f ? 20.0 * std::log10 ((double) p) : -100.0) - (double) e.levelDb);
+        }
+        if (d.size() < 3) return 0.0;
+        double m = 0.0; for (auto v : d) m += v; m /= (double) d.size();
+        double s = 0.0; for (auto v : d) s += (v - m) * (v - m);
+        return std::sqrt (s / (double) d.size());
+    }
+}
+
+void SoloProcessor::takeNewCaptureId()
+{
+    releaseId (captureId);
+    do captureId = juce::Uuid().toString(); while (! claimId (captureId));
+}
+
+void SoloProcessor::syncRate()
+{
+    if (rate <= 0.0) return;
+    if (eventsRate <= 0.0) { eventsRate = rate; return; }
+    if (std::abs (eventsRate - rate) < 1.0) return;
+    // le projet tourne à une autre fréquence que celle de la prise : les deux suivent, ensemble
+    const double k = rate / eventsRate;
+    worker.cancel.store (true);
+    {
+        const juce::ScopedLock sl (evLock);
+        for (auto& e : evts) { e.start = (juce::int64) std::llround ((double) e.start * k); e.end = (juce::int64) std::llround ((double) e.end * k); }
+    }
+    store.resample (k);
+    if (! store.empty()) storeDirty = true;
+    dirtyFrom = dirtyTo = -1;
+    eventsRate = rate;
+    ++evRevision;
+    publish();
+}
+
 SoloProcessor::SoloProcessor()
     : AudioProcessor (BusesProperties().withInput ("Input", juce::AudioChannelSet::stereo(), true)
                                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
@@ -14,7 +71,7 @@ SoloProcessor::SoloProcessor()
     pT[0] = raw (params::targetS); pT[1] = raw (params::targetT); pT[2] = raw (params::targetCH); pT[3] = raw (params::targetF); pT[4] = raw (params::targetK);
     pTame[0] = raw (params::tameSib); pTame[1] = raw (params::tameCons); pTame[2] = raw (params::tameBreath);
     apvts.state.setProperty ("preset", "INIT", nullptr);
-    captureId = juce::Uuid().toString();
+    takeNewCaptureId();
     worker.startThread (juce::Thread::Priority::low);
     startTimerHz (30);
 }
@@ -27,6 +84,7 @@ SoloProcessor::~SoloProcessor()
     worker.wake.signal();
     worker.stopThread (4000);
     if (storeDirty && ! store.empty()) store.save (captureFile());
+    releaseId (captureId);
 }
 
 bool SoloProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -177,7 +235,7 @@ void SoloProcessor::clearCapture()
     for (auto& c : tameRefCount) c = 0;
     juce::File old = captureFile();
     old.deleteFile();
-    captureId = juce::Uuid().toString();
+    takeNewCaptureId();
     dirtyFrom = dirtyTo = -1;
     storeDirty = false;
     listening = -1;
@@ -346,6 +404,7 @@ void SoloProcessor::timerCallback()
         latencyNow.store (latency);
         setLatencySamples (latency);
     }
+    syncRate();   // avant de vider la capture : ce qui arrive est compté à la fréquence de l'audio
     manual.collect();
     if (! manual.isPlaying()) listening = -1;
 
@@ -388,7 +447,7 @@ void SoloProcessor::timerCallback()
     }
 
     // la prise enregistrée à part, une fois la capture au repos
-    if (storeDirty && (lastCaptureMs == 0 || now - lastCaptureMs > 2000) && ! store.empty())
+    if (storeDirty && (lastCaptureMs == 0 || now - lastCaptureMs > 2000 || saveSoon.exchange (false)) && ! store.empty())
     {
         store.save (captureFile());
         storeDirty = false;
@@ -490,7 +549,14 @@ void SoloProcessor::getStateInformation (juce::MemoryBlock& dest)
     presets.writeState (state);
     juce::ValueTree man ("MANUAL");
     man.setProperty ("capture", store.empty() ? juce::String() : captureId, nullptr);
+    // le projet est sauvé : la prise aussi, tout de suite (pas 2 s plus tard ; un DAW fermé brutalement ne la perd plus)
+    if (storeDirty && ! store.empty())
+    {
+        if (juce::MessageManager::existsAndIsCurrentThread()) { store.save (captureFile()); storeDirty = false; }
+        else saveSoon.store (true);   // demandé depuis un autre fil : le prochain tour du fil des messages l'écrit
+    }
     man.setProperty ("rate", captureRate(), nullptr);
+    man.setProperty ("rateKnown", eventsRate > 0.0 || rate > 0.0, nullptr);   // sans : un état sauvé avant l'audio, « rate » n'y est pas fiable
     man.setProperty ("hoverListen", hoverListen, nullptr);
     man.setProperty ("autoCapture", capturing.load(), nullptr);
 #if ONIRIQUE_UI_TEST
@@ -532,30 +598,65 @@ void SoloProcessor::setStateInformation (const void* data, int size)
     hoverListen = (bool) man.getProperty ("hoverListen", true);
     capturing.store ((bool) man.getProperty ("autoCapture", true));
     std::vector<Event> got;
-    const double was = (double) man.getProperty ("rate", 0.0), now = captureRate();
-    const double k = was > 0.0 && rate > 0.0 && std::abs (was - now) > 1.0 ? now / was : 1.0;   // le projet rouvert à une autre fréquence
     for (auto v : man)
     {
         Event e;
-        e.start = (juce::int64) ((double) v["a"].toString().getLargeIntValue() * k);
-        e.end = (juce::int64) ((double) v["b"].toString().getLargeIntValue() * k);
+        e.start = v["a"].toString().getLargeIntValue();
+        e.end = v["b"].toString().getLargeIntValue();
         e.family = juce::jlimit (0, 2, (int) v["f"]); e.letter = v["l"].toString();
         e.levelDb = (float) v["lv"]; e.saliencyDb = (float) v["sal"]; e.gainDb = (float) v["g"];
         e.manual = (bool) v.getProperty ("m", false); e.muted = (bool) v.getProperty ("x", false);
         got.push_back (e);
     }
+
+    // la prise : celle du projet. Une copie (piste dupliquée, l'autre plugin est encore ouvert) en garde une à elle.
+    // Le même plugin qui relit son propre état (annuler, A/B…) garde la sienne : en mémoire, elle est la plus récente.
+    // (un état sans prise mais avec des événements, relu par le DAW en cours de session : la prise en mémoire reste aussi ;
+    //  c'est ce qui vidait les cases dans FL Studio, la prise rechargée d'un fichier pas encore écrit)
+    const juce::String id = man["capture"].toString();
+    const bool keepOwn = ! store.empty() && (id == captureId || (id.isEmpty() && ! got.empty()));
+    if (keepOwn && ! captureFile().existsAsFile()) storeDirty = true;   // son fichier manque : réécrit au prochain tour
+    if (! keepOwn)
+    {
+        worker.cancel.store (true);
+        store.clear();
+        storeDirty = false;
+        dirtyFrom = dirtyTo = -1;
+        if (id.isNotEmpty())
+        {
+            const auto f = captureFile().getSiblingFile (id + ".ocap");
+            releaseId (captureId);
+            if (claimId (id)) captureId = id; else takeNewCaptureId();
+            store.load (f);   // absent (autre ordinateur, fichier effacé) : les réglages s'appliquent quand même
+            if (captureId != id && ! store.empty()) storeDirty = true;   // la copie écrit son propre fichier
+        }
+    }
+
+    // la fréquence des positions. Avant, un projet sauvé avant que l'audio démarre notait 44100 quelle que soit la vraie :
+    // rouvert en 48 kHz, tout était décalé (les cases ne tombaient plus sur la voix). Ces états-là, on les remet en place
+    // en regardant où les événements retombent sur la prise.
+    double was = (double) man.getProperty ("rate", 0.0);
+    if (! (bool) man.getProperty ("rateKnown", false))
+    {
+        if (! store.empty() && got.size() >= 3)
+        {
+            double best = misfit (store, got, 1.0), bk = 1.0;
+            for (double c : { 44100.0 / 48000.0, 48000.0 / 44100.0 })
+            {
+                const double m = misfit (store, got, c);
+                if (m < best * 0.5 && m < best - 3.0) { best = m; bk = c; }
+            }
+            if (bk != 1.0)
+                for (auto& e : got) { e.start = (juce::int64) std::llround ((double) e.start * bk); e.end = (juce::int64) std::llround ((double) e.end * bk); }
+        }
+        if (std::abs (was - 44100.0) < 1.0) was = 0.0;   // pas fiable : la fréquence de l'audio fera foi
+    }
     {
         const juce::ScopedLock sl (evLock);
         evts = std::move (got);
     }
-    const juce::String id = man["capture"].toString();
-    store.clear();
-    if (id.isNotEmpty())
-    {
-        captureId = id;
-        store.load (captureFile());   // absent (autre ordinateur, fichier effacé) : les réglages s'appliquent quand même
-    }
-    storeDirty = false;
+    eventsRate = was > 0.0 ? was : 0.0;
+    syncRate();   // l'audio tourne déjà à une autre fréquence : prise et événements la suivent
     for (auto& t : tameSeen) t = -1.0f;   // TOUT RÉDUIRE relu (les événements à la main gardent leur gain)
     ++evRevision;
     publish();

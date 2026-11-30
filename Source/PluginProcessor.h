@@ -67,7 +67,8 @@ public:
     const onirique::deess::Store& capture() const { return store; }
     const std::vector<Event>& events() const { return evts; }
     int eventsRevision() const { return evRevision; }
-    double captureRate() const { return rate > 0.0 ? rate : 44100.0; }
+    // la fréquence dans laquelle la prise et les événements sont comptés : celle du projet relu tant que l'audio n'a pas démarré
+    double captureRate() const { return eventsRate > 0.0 ? eventsRate : (rate > 0.0 ? rate : 44100.0); }
 
     bool isCapturing() const { return capturing.load(); }   // CAPTURE AUTO (allumée par défaut)
     bool isRecording() const;                                // du nouveau vient d'être enregistré
@@ -100,6 +101,8 @@ private:
     void launchAnalysis();
     void takeResults();
     juce::File captureFile() const;
+    void syncRate();              // prise et événements remis à la fréquence de l'audio (fil des messages)
+    void takeNewCaptureId();      // une prise à soi, jamais partagée avec un autre plugin ouvert (piste dupliquée)
 
     // le travail d'analyse, sur un fil à part
     struct Worker : juce::Thread
@@ -132,6 +135,8 @@ private:
     int dbgWritten = 0, dbgSkipped = 0;
 
     double rate = 0.0;
+    double eventsRate = 0.0;      // 0 : pas encore connue
+    std::atomic<bool> saveSoon { false };
     int latency = 0, latencyMix = 0, latencyLive = 0;
     std::atomic<int> latencyNow { 0 };   // celle du moment (LIVE en AUTO : courte), lue par le fil audio
     bool liveReported = false;

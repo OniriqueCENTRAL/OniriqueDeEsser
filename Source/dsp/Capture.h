@@ -157,6 +157,32 @@ public:
     juce::int64 firstSample() const { const auto sp = spans(); return sp.empty() ? 0 : sp.front().first; }
     juce::int64 lastSample() const { const auto sp = spans(); return sp.empty() ? 0 : sp.back().second; }
 
+    /** La prise remise à une autre fréquence (k = nouvelle / ancienne) : chaque morceau continu, interpolé. */
+    void resample (double k)
+    {
+        if (k <= 0.0 || std::abs (k - 1.0) < 1.0e-6 || chunks.empty()) return;
+        Store out;
+        std::vector<float> x, y;
+        for (auto [a, b] : spans())
+        {
+            const int n = (int) (b - a);
+            x.resize ((size_t) n);
+            read (a, x.data(), n);
+            const int m = std::max (1, (int) std::llround ((double) n * k));
+            y.resize ((size_t) m);
+            for (int i = 0; i < m; ++i)
+            {
+                const double s = (double) i / k;
+                const int j = std::min ((int) s, n - 1), j2 = std::min (j + 1, n - 1);
+                const float f = (float) (s - (double) j);
+                y[(size_t) i] = x[(size_t) j] + (x[(size_t) j2] - x[(size_t) j]) * f;
+            }
+            out.write ((juce::int64) std::llround ((double) a * k), y.data(), m);
+        }
+        chunks = std::move (out.chunks);
+        ++revision;
+    }
+
     // ---- sauvegarde : 'OCAP', version, puis chaque bloc (index, masque, 32768 échantillons en 16 bits), le tout compressé
     bool save (const juce::File& f) const
     {
