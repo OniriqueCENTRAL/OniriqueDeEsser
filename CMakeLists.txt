@@ -36,6 +36,13 @@ if(APPLE)
     list(APPEND SOLO_FORMATS AU)
 endif()
 
+# AAX (Pro Tools) : seulement si on le demande (cmake -DONIRIQUE_AAX=ON), avec le SDK AAX embarqué par JUCE.
+# Pro Tools n'ouvre le .aaxplugin qu'une fois signé avec les outils PACE.
+option(ONIRIQUE_AAX "Compiler aussi le format AAX" OFF)
+if(ONIRIQUE_AAX)
+    list(APPEND SOLO_FORMATS AAX)
+endif()
+
 juce_add_plugin(${SOLO_TARGET}
     COMPANY_NAME                Onirique
     PLUGIN_MANUFACTURER_CODE    Onir
